@@ -1,0 +1,144 @@
+name: Deploy to Server
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment Environment'
+        required: true
+        default: 'DEV'
+        type: choice
+        options:
+          - DEV
+          - STAGING
+
+env:
+  CONTAINER_NAME: dochub          # must differ from the DB container name (dochub-db)
+  CONTAINER_PORT: 8081
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || 'DEV' }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up JDK 21
+      uses: actions/setup-java@v4
+      with:
+        java-version: '21'
+        distribution: 'temurin'
+
+    - name: Cache Maven dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2
+        key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+        restore-keys: ${{ runner.os }}-m2
+
+    - name: Build with Maven
+      run: |
+        # The parent pom is not a module of the root aggregator - install it first
+        # so the module poms can resolve com.dochub:parent.
+        mvn -f parent/pom.xml clean install -B -Dmaven.test.skip=true
+        mvn clean install -B -Dmaven.test.skip=true
+
+    - name: Find JAR file
+      id: find-jar
+      run: |
+        JAR_FILE=$(find dochub-api/target -name "uber-dochub-api-*.jar" | head -n 1)
+        if [ -z "$JAR_FILE" ]; then
+          echo "Could not find uber JAR in dochub-api/target"
+          exit 1
+        fi
+        echo "jar_path=$JAR_FILE" >> $GITHUB_OUTPUT
+        echo "jar_name=$(basename $JAR_FILE)" >> $GITHUB_OUTPUT
+
+    - name: Create Dockerfile
+      run: |
+        cat > dochub-api/target/Dockerfile << EOF
+        FROM eclipse-temurin:21
+        WORKDIR /app
+        COPY ${{ steps.find-jar.outputs.jar_name }} app.jar
+        EXPOSE ${{ env.CONTAINER_PORT }}
+        ENTRYPOINT ["java", "-jar", "app.jar"]
+        EOF
+
+    - name: Setup SSH
+      run: |
+        mkdir -p ~/.ssh
+        echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+        chmod 600 ~/.ssh/id_rsa
+        ssh-keyscan -H ${{ vars.REMOTE_ADDRESS }} >> ~/.ssh/known_hosts
+
+    - name: Upload files to server
+      run: |
+        # Create deployment directory
+        ssh ${{ vars.REMOTE_USER }}@${{ vars.REMOTE_ADDRESS }} "mkdir -p ~/dochub-deployment"
+
+        # Upload JAR file
+        scp ${{ steps.find-jar.outputs.jar_path }} ${{ vars.REMOTE_USER }}@${{ vars.REMOTE_ADDRESS }}:~/dochub-deployment/
+
+        # Upload Dockerfile
+        scp dochub-api/target/Dockerfile ${{ vars.REMOTE_USER }}@${{ vars.REMOTE_ADDRESS }}:~/dochub-deployment/
+
+    - name: Build and run Docker container
+      run: |
+        ssh ${{ vars.REMOTE_USER }}@${{ vars.REMOTE_ADDRESS }} << 'EOF'
+          cd ~/dochub-deployment
+
+          # Stop and remove existing container if any
+          echo "Stopping existing container if any..."
+          docker stop ${{ env.CONTAINER_NAME }} 2>/dev/null || true
+          docker rm ${{ env.CONTAINER_NAME }} 2>/dev/null || true
+
+          # Build Docker image
+          echo "Building Docker image..."
+          docker build -t ${{ env.CONTAINER_NAME }} .
+
+          # Start container with host network mode
+          echo "Starting container..."
+          docker run -d \
+            --name ${{ env.CONTAINER_NAME }} \
+            --restart unless-stopped \
+            --network host \
+            -e APP_URL="${{ vars.APP_URL }}" \
+            -e APP_BASE_URL="${{ vars.APP_BASE_URL }}" \
+            -e CORS_ALLOW_ORIGIN="${{ vars.CORS_ALLOW_ORIGIN }}" \
+            -e DB_HOSTNAME="${{ vars.DB_HOSTNAME }}" \
+            -e DB_USER="${{ secrets.DB_USER }}" \
+            -e DB_PASSWORD="${{ secrets.DB_PASSWORD }}" \
+            -e ENCRYPTION_KEY="${{ secrets.ENCRYPTION_KEY }}" \
+            -e SENDGRID_API_KEY="${{ secrets.SENDGRID_API_KEY }}" \
+            -e AUTH_JWK_URL="${{ vars.AUTH_JWK_URL }}" \
+            -e S3_DO_KEY_ACCESS="${{ secrets.S3_DO_KEY_ACCESS }}" \
+            -e S3_DO_KEY_SECRET="${{ secrets.S3_DO_KEY_SECRET }}" \
+            -e S3_DO_ENDPOINT="${{ vars.S3_DO_ENDPOINT }}" \
+            -e S3_DO_REGION="${{ vars.S3_DO_REGION }}" \
+            -e S3_DO_URL_EXPIRE_HOURS="${{ vars.S3_DO_URL_EXPIRE_HOURS }}" \
+            -e S3_DO_SPACE_ICONS="${{ vars.S3_DO_SPACE_ICONS }}" \
+            -e S3_DO_DOCUMENT_PHOTOS_BUCKET="${{ vars.S3_DO_DOCUMENT_PHOTOS_BUCKET }}" \
+            ${{ env.CONTAINER_NAME }}
+
+          # Clean up JAR file
+          echo "Cleaning up JAR file..."
+          rm -f ~/dochub-deployment/*.jar
+
+          # Check container status
+          echo "Checking container status..."
+          docker ps | grep ${{ env.CONTAINER_NAME }}
+        EOF
+
+    - name: Display deployment info
+      run: |
+        echo "Deployment completed successfully!"
+        echo "Environment: ${{ github.event.inputs.environment || 'DEV' }}"
+        echo "Container '${{ env.CONTAINER_NAME }}' is running on port ${{ env.CONTAINER_PORT }}"
+        echo "Access the application at: ${{ vars.APP_URL }}"
+
+    - name: Show container logs
+      if: always()
+      run: |
+        ssh ${{ vars.REMOTE_USER }}@${{ vars.REMOTE_ADDRESS }} "docker logs --tail 50 ${{ env.CONTAINER_NAME }}"

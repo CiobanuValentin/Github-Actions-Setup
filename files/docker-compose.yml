@@ -1,0 +1,18 @@
+# PostgreSQL for the DocHub app — lives on the droplet at /etc/database/docker-compose.yml
+# Start with:  cd /etc/database && docker compose up -d
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: dochub-db          # must NOT match the app container name (dochub)
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: dochub
+      POSTGRES_PASSWORD: CHANGE_ME_STRONG_PASSWORD
+      POSTGRES_DB: dochub
+    ports:
+      - "5433:5432"                    # host:container — DEV ONLY (exposes DB publicly).
+                                       # In production remove this block or restrict via ufw.
+    volumes:
+      - db:/var/lib/postgresql/data    # named volume so data survives restarts/redeploys
+volumes:
+  db:
